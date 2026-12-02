@@ -7,8 +7,9 @@
 - 秋令时回拨中**重复的当地时刻 → 取较早一刻**（`fold=0`）；
 - 编辑可从指定周起修改常规时段；也可按期号把单期改到指定 **UTC 时刻**或停播，
   **单期安排优先，期号不变**；
-- 同一 UTC 时刻撞期时**整笔事务退回，旧表照用**；
-- 按 UTC 半开区间 `[start, end)` 查询实际播出时刻，走索引，**不从首周逐周展开**。
+- 同一 UTC 时刻撞期时**整笔事务退回，旧表照用**；相差一微秒的两期可以并存；
+- 按 UTC 半开区间 `[start, end)` 查询实际播出时刻，**微秒精度**，先走索引按整秒
+  前缀定位，再按解析后的 UTC 时刻精确筛选和排序，**不从首周逐周展开**。
 
 ## 目录结构
 
@@ -19,7 +20,7 @@ radio/
   schemas.py      # Pydantic 请求/响应模型
   seed.py         # /docs 演示数据（含美/欧 2026 两次 DST 切换）
   main.py         # FastAPI 路由
-tests/            # pytest + TestClient，17 个用例
+tests/            # pytest + TestClient，含小数秒查询、撞期回退、WAL 快照用例
 Dockerfile, docker-compose.yml
 ```
 
@@ -39,8 +40,13 @@ CREATE UNIQUE INDEX ux_episodes_air_utc
     ON episodes(air_utc) WHERE air_utc IS NOT NULL;
 ```
 
-- **查询不展开**：`GET /schedule` 只是对物化表做一次带索引的区间扫描
-  （`EXPLAIN QUERY PLAN` 可见 `SEARCH episodes USING INDEX ux_episodes_air_utc`），
+- **查询不展开、微秒精度**：`GET /schedule` 分两阶段。物化表里的 `air_utc` 是 ISO
+  文本（整秒以 `Z` 结尾，小数秒在 `Z` 前带 `.ffffff`），同一秒内文本字典序与真实时间
+  顺序不一致（`'...:00Z'` 与 `'...:00.500000Z'` 直接比较会漏行/错序）。因此 SQL 只按
+  **整秒文本前缀**做一次带索引的区间扫描（`EXPLAIN QUERY PLAN` 可见
+  `SEARCH episodes USING INDEX ... (air_utc>? AND air_utc<?)`），取回候选超集；随后把
+  文本解析回 UTC `datetime`，在 Python 侧施加精确的半开谓词 `start <= air_utc < end`
+  并按实际时刻、栏目、期号排序。微秒精度完整保留，含起点、不含终点。
   停播/跳过的期号 `air_utc IS NULL`，天然不进结果。
 - **校验期间仍可查旧表**：SQLite 开 **WAL**，写事务（`BEGIN IMMEDIATE`）不阻塞读连接；
   撞期时事务回滚，物化表与规则表都恢复原样，旧节目单继续可用。
@@ -58,7 +64,7 @@ CREATE UNIQUE INDEX ux_episodes_air_utc
 | `GET /shows/{id}/slot-rules` | 查看常规时段规则 |
 | `PUT /shows/{id}/episodes/{n}` | 单期改到 UTC 时刻 / 停播 / 清除安排 |
 | `GET /shows/{id}/episodes` | 该栏目全部期号与落位（含 skipped/cancelled） |
-| `GET /schedule?start=…Z&end=…Z` | UTC 半开区间节目单，含起点不含终点 |
+| `GET /schedule?start=…Z&end=…Z` | UTC 半开区间节目单（微秒精度，含起点不含终点），索引定位 + 解析后精确筛选排序 |
 | `GET /health`、`GET /docs` | 健康检查、Swagger 演示页 |
 
 时间参数必须带时区（如 `2026-03-15T23:00:00Z`），无时区返回 422。
@@ -90,6 +96,18 @@ RADIO_DB_PATH=/tmp/test.db .venv/bin/python -m pytest tests/ -v
 - **Midnight Wave**（America/New_York，周日 02:30）
   - 第 9 期（2026-03-08）落在春令时缺口 → `skipped`；
   - 第 43 期（2026-11-01）回拨日重复时刻 → 取较早一刻（EST，UTC-5）`07:30Z`；
-  - 第 45 期起常规时段改为周六 21:00；第 5 期单期改到 `2026-02-10T23:00Z`；第 30 期停播。
+  - 第 45 期起常规时段改为周六 21:00；第 5 期单期改到 `2026-02-10T23:00:00.500000Z`；
+    第 30 期停播。
 - **World Music Hour**（Europe/Berlin，周日 02:30）
-  - 第 12 期（2026-03-29）缺口 → `skipped`；第 42 期（2026-10-25）取较早一刻（CEST，UTC+2）`00:30Z`。
+  - 第 12 期（2026-03-29）缺口 → `skipped`；第 42 期（2026-10-25）取较早一刻（CEST，UTC+2）`00:30Z`；
+  - 第 1 期单期改到 `2026-02-10T23:00:00Z`，与 Midnight Wave 第 5 期落在**同一秒**
+    （整秒 vs 0.5 秒），`/docs` 里可直接验证小数秒查询、排序和撞期回退。
+
+### `/docs` 演示步骤
+
+1. `GET /schedule`：`start=2026-02-10T23:00:00Z`、`end=2026-02-10T23:00:01Z`
+   → 同一秒两期都返回，整秒在前、小数秒在后；
+2. 终点改成 `2026-02-10T23:00:00.500000Z` → 只剩整秒那期（终点不含）；
+3. `PUT /shows/1/episodes/6`，`air_utc=2026-02-10T23:00:00.500000Z`
+   → 返回 **409 collision**，整笔退回，第 6 期仍在常规时段；
+   把时刻改成 `.500001Z`（相差一微秒）→ 200，两期并存。

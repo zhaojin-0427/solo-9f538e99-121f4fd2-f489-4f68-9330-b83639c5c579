@@ -342,3 +342,173 @@ def test_build_episodes_override_precedence_directly():
     assert episodes[1].air_utc == datetime(2026, 2, 1, 8, 0, tzinfo=timezone.utc)
     assert episodes[2].status == STATUS_CANCELLED
     assert episodes[2].air_utc is None
+
+
+# --------------------------------------------------------------------------- #
+# Sub-second precision: same-second whole/fractional episodes, half-open UTC
+# range filtering and chronological ordering on parsed datetimes
+# --------------------------------------------------------------------------- #
+
+def _schedule(client, start, end):
+    return client.get("/schedule", params={"start": start, "end": end}).json()
+
+
+def test_same_second_whole_and_fractional_episodes_both_found_and_ordered(client):
+    a = _create(client, name="A", tz="UTC", weekday="monday", hour=9, minute=0)
+    b = _create(client, name="B", tz="UTC", weekday="tuesday", hour=9, minute=0)
+    whole = "2026-05-01T10:00:00Z"
+    frac = "2026-05-01T10:00:00.500000Z"
+    assert client.put(f"/shows/{a['id']}/episodes/1",
+                      json={"action": "reschedule", "air_utc": whole}).status_code == 200
+    assert client.put(f"/shows/{b['id']}/episodes/1",
+                      json={"action": "reschedule", "air_utc": frac}).status_code == 200
+
+    # One second-wide window starting at the whole second must contain both,
+    # with the earlier (whole-second) episode first -- no miss, no reorder.
+    rows = _schedule(client, "2026-05-01T10:00:00Z", "2026-05-01T10:00:01Z")
+    assert [(r["show_id"], r["air_utc"]) for r in rows] == [
+        (a["id"], "2026-05-01T10:00:00Z"),
+        (b["id"], "2026-05-01T10:00:00.500000Z"),
+    ]
+
+    # Fractional start is inclusive: the whole-second episode is excluded.
+    rows = _schedule(client, frac, "2026-05-01T10:00:01Z")
+    assert [(r["show_id"], r["air_utc"]) for r in rows] == [
+        (b["id"], "2026-05-01T10:00:00.500000Z"),
+    ]
+
+    # Fractional end is exclusive: the fractional episode is excluded.
+    rows = _schedule(client, whole, frac)
+    assert [(r["show_id"], r["air_utc"]) for r in rows] == [
+        (a["id"], "2026-05-01T10:00:00Z"),
+    ]
+
+    # Boundaries at 0.1s around the fractional instant keep microsecond meaning.
+    rows = _schedule(client, "2026-05-01T10:00:00.499999Z",
+                     "2026-05-01T10:00:00.500001Z")
+    assert [r["show_id"] for r in rows] == [b["id"]]
+
+
+def test_episodes_one_microsecond_apart_coexist_and_half_open_window(client):
+    a = _create(client, name="A", tz="UTC", weekday="monday", hour=9, minute=0)
+    b = _create(client, name="B", tz="UTC", weekday="tuesday", hour=9, minute=0)
+    t0 = "2026-05-02T10:00:00Z"
+    t1 = "2026-05-02T10:00:00.000001Z"
+    assert client.put(f"/shows/{a['id']}/episodes/1",
+                      json={"action": "reschedule", "air_utc": t0}).status_code == 200
+    assert client.put(f"/shows/{b['id']}/episodes/1",
+                      json={"action": "reschedule", "air_utc": t1}).status_code == 200
+
+    # End is exclusive at microsecond granularity: only the .000000 episode.
+    rows = _schedule(client, t0, t1)
+    assert [r["air_utc"] for r in rows] == ["2026-05-02T10:00:00Z"]
+    # Start is inclusive at microsecond granularity: only the .000001 episode.
+    rows = _schedule(client, t1, "2026-05-02T10:00:00.000002Z")
+    assert [r["air_utc"] for r in rows] == ["2026-05-02T10:00:00.000001Z"]
+    # A window covering both orders them chronologically.
+    rows = _schedule(client, t0, "2026-05-02T10:00:00.000002Z")
+    assert [r["air_utc"] for r in rows] == [
+        "2026-05-02T10:00:00Z", "2026-05-02T10:00:00.000001Z",
+    ]
+
+
+def test_fractional_second_collision_is_rejected_and_rolled_back(client):
+    a = _create(client, name="A", tz="UTC", weekday="monday", hour=9, minute=0)
+    b = _create(client, name="B", tz="UTC", weekday="tuesday", hour=9, minute=0)
+    frac = "2026-05-01T10:00:00.500000Z"
+    assert client.put(f"/shows/{a['id']}/episodes/1",
+                      json={"action": "reschedule", "air_utc": frac}).status_code == 200
+
+    before = _schedule(client, "2026-05-01T00:00:00Z", "2026-05-02T00:00:00Z")
+    # Pinning another episode to the exact same fractional instant is rejected.
+    clash = client.put(f"/shows/{b['id']}/episodes/1",
+                       json={"action": "reschedule", "air_utc": frac})
+    assert clash.status_code == 409
+    assert clash.json()["detail"]["error"] == "collision"
+
+    # One microsecond away is accepted: sub-second instants coexist.
+    near = client.put(f"/shows/{b['id']}/episodes/1",
+                      json={"action": "reschedule",
+                            "air_utc": "2026-05-01T10:00:00.500001Z"})
+    assert near.status_code == 200
+
+    # The rejected edit changed nothing; the accepted one is visible.
+    after = _schedule(client, "2026-05-01T00:00:00Z", "2026-05-02T00:00:00Z")
+    assert {r["air_utc"] for r in after} == {
+        "2026-05-01T10:00:00.500000Z", "2026-05-01T10:00:00.500001Z",
+    }
+    assert len(after) == len(before) + 1
+
+
+def test_schedule_scan_uses_air_utc_index_and_keeps_db_snapshot(tmp_path):
+    from radio.db import schedule_scan_bounds
+
+    path = str(tmp_path / "plan.db")
+    db.init_db(path)
+    conn = db.connect(path)
+    lower, upper = schedule_scan_bounds(
+        datetime(2026, 5, 1, 10, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 5, 1, 10, 0, 0, 500000, tzinfo=timezone.utc),
+    )
+    # Coarse prefix bounds cover the whole end second as a superset.
+    assert lower == "2026-05-01T10:00:00"
+    assert upper == "2026-05-01T10:00:01"
+
+    plan = conn.execute(
+        "EXPLAIN QUERY PLAN "
+        "SELECT e.show_id, e.air_utc FROM episodes e JOIN shows s ON s.id = e.show_id "
+        "WHERE e.air_utc >= ? AND e.air_utc < ?",
+        (lower, upper),
+    ).fetchall()
+    episodes_step = next(row[3] for row in plan if "SEARCH e" in row[3])
+    # The range must be positioned by an air_utc index (SQLite may pick either
+    # the partial unique index or the dedicated range index), never a scan.
+    assert "USING INDEX" in episodes_step
+    assert "air_utc" in episodes_step
+    conn.close()
+
+
+def test_schedule_query_reads_committed_snapshot_while_write_is_open(client):
+    show = _create(client, tz="UTC", weekday="monday", hour=9, minute=0, weeks=5)
+    before = _schedule(client, "2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z")
+    assert before  # committed schedule exists
+
+    # Hold an open write transaction (editor validation in progress) on a
+    # separate connection; the API reader must keep serving the old committed
+    # schedule from one snapshot instead of blocking.
+    writer = db.connect(db.DEFAULT_DB_PATH)
+    writer.execute("BEGIN IMMEDIATE")
+    writer.execute(
+        "INSERT INTO shows (name, timezone, first_monday, num_weeks) "
+        "VALUES ('Pending', 'UTC', '2026-01-05', 3)")
+    try:
+        rows = _schedule(client, "2026-01-01T00:00:00Z", "2027-01-01T00:00:00Z")
+        assert rows == before
+    finally:
+        writer.rollback()
+        writer.close()
+
+    # After rollback nothing changed; a committed edit becomes visible.
+    assert _schedule(client, "2026-01-01T00:00:00Z",
+                     "2027-01-01T00:00:00Z") == before
+    assert client.put(f"/shows/{show['id']}/episodes/1",
+                      json={"action": "reschedule",
+                            "air_utc": "2026-06-01T08:30:15.250000Z"}).status_code == 200
+    rows = _schedule(client, "2026-06-01T08:30:15Z", "2026-06-01T08:30:16Z")
+    assert [r["air_utc"] for r in rows] == ["2026-06-01T08:30:15.250000Z"]
+
+
+def test_seed_demo_contains_same_second_fractional_pair(tmp_path):
+    path = str(tmp_path / "seed.db")
+    db.init_db(path, seed=True)
+    conn = db.connect(path)
+    rows = conn.execute(
+        "SELECT air_utc FROM episodes WHERE air_utc LIKE '2026-02-10T23:00:00%' "
+        "ORDER BY air_utc"
+    ).fetchall()
+    # Text order alone would put the fractional row first; values are what
+    # matters here -- both instants of the same UTC second are materialised.
+    assert {row["air_utc"] for row in rows} == {
+        "2026-02-10T23:00:00Z", "2026-02-10T23:00:00.500000Z",
+    }
+    conn.close()

@@ -14,6 +14,15 @@ Concurrency: WAL mode lets readers keep serving the old table while a writer
 validates and installs a new schedule.  A partial unique index on
 ``air_utc`` makes same-instant collisions impossible to commit; the offending
 transaction is rolled back and the old rows remain untouched.
+
+Sub-second precision: ``air_utc`` keeps microseconds as ISO-8601 text (e.g.
+``2026-05-01T10:00:00.500000Z``).  Lexicographic text order does not match
+real time *inside one second* because a whole-second value ends in ``Z``
+while a fractional value has ``.ffffff`` before the ``Z``.  Range queries are
+therefore two-stage: an indexed scan positions on whole-second *text prefix*
+bounds (a superset of the answer), then the actual half-open UTC filtering
+and ordering happen on parsed ``datetime`` values -- see
+:func:`schedule_scan_bounds` and :func:`query_schedule`.
 """
 
 from __future__ import annotations
@@ -22,12 +31,14 @@ import os
 import sqlite3
 from contextlib import contextmanager
 from collections.abc import Iterator
+from datetime import datetime, timedelta, timezone
 
 from .scheduling import (
     EpisodeOverride,
     ShowSpec,
     SlotRule,
     build_episodes,
+    parse_iso_utc,
     to_iso_z,
 )
 
@@ -159,8 +170,6 @@ def _load_rules(conn: sqlite3.Connection, show_id: int) -> list[SlotRule]:
 
 
 def _load_overrides(conn: sqlite3.Connection, show_id: int) -> dict[int, EpisodeOverride]:
-    from .scheduling import parse_iso_utc
-
     rows = conn.execute(
         "SELECT episode_no, action, air_utc FROM episode_overrides "
         "WHERE show_id = ?",
@@ -231,3 +240,75 @@ def rebuild_episodes(conn: sqlite3.Connection, show_id: int) -> None:
             for e in episodes
         ],
     )
+
+
+# --------------------------------------------------------------------------- #
+# Schedule range query: indexed coarse scan + exact UTC filtering/sorting
+# --------------------------------------------------------------------------- #
+
+def schedule_scan_bounds(start: datetime, end: datetime) -> tuple[str, str]:
+    """Build whole-second text-prefix bounds for the indexed coarse scan.
+
+    ``air_utc`` is stored as ISO-8601 text ending in ``Z``; every instant in
+    the half-open UTC window ``[start, end)`` -- including fractional-second
+    ones -- has a stored value whose text lies inside the half-open prefix
+    window ``[start_second_prefix, (end_second + 1s)_prefix)``:
+
+    * any instant >= ``start`` belongs to ``start``'s second or later, so its
+      text is >= that second's 19-char prefix (e.g. ``2026-05-01T10:00:00``);
+    * any instant <  ``end`` belongs to ``end``'s second at the latest, so its
+      text is strictly < the next second's prefix.
+
+    The bounds are deliberately a superset: the exact microsecond-accurate
+    half-open predicate is applied afterwards on parsed datetimes.  Both
+    bounds are plain prefix strings (no trailing ``Z``), which keeps the
+    lexicographic comparison correct whether or not a value carries
+    fractional seconds.
+    """
+    start_utc = start.astimezone(timezone.utc)
+    end_utc = end.astimezone(timezone.utc)
+    lower = start_utc.replace(microsecond=0, tzinfo=None).isoformat(
+        timespec="seconds"
+    )
+    upper_second = (end_utc + timedelta(seconds=1)).replace(
+        microsecond=0, tzinfo=None
+    )
+    upper = upper_second.isoformat(timespec="seconds")
+    return lower, upper
+
+
+def query_schedule(
+    conn: sqlite3.Connection, start: datetime, end: datetime
+) -> list[sqlite3.Row]:
+    """Return on-air episodes in the half-open UTC range ``[start, end)``.
+
+    Stage 1 locates candidates with one indexed range scan on an
+    ``air_utc`` index (``ix_episodes_air_utc_range`` or the partial unique
+    ``ux_episodes_air_utc`` -- SQLite picks either) using whole-second
+    text-prefix bounds; stage 2 parses each candidate's stored text back into
+    a UTC ``datetime`` and applies the exact half-open predicate plus
+    chronological ordering in Python, so microsecond precision is preserved
+    and the string-comparison ambiguity between ``...:00Z`` and
+    ``...:00.500000Z`` cannot drop or reorder an episode.  The whole query
+    runs on one connection, so it reads a single committed snapshot even
+    while a writer transaction is open.
+    """
+    lower, upper = schedule_scan_bounds(start, end)
+    rows = conn.execute(
+        "SELECT e.show_id, s.name AS show_name, e.episode_no, e.status, "
+        "       e.air_utc, e.local_date "
+        "FROM episodes e JOIN shows s ON s.id = e.show_id "
+        "WHERE e.air_utc >= ? AND e.air_utc < ?",
+        (lower, upper),
+    ).fetchall()
+
+    start_utc = start.astimezone(timezone.utc)
+    end_utc = end.astimezone(timezone.utc)
+    in_range: list[tuple[datetime, sqlite3.Row]] = []
+    for row in rows:
+        air_utc = parse_iso_utc(row["air_utc"])
+        if start_utc <= air_utc < end_utc:
+            in_range.append((air_utc, row))
+    in_range.sort(key=lambda item: (item[0], item[1]["show_id"],
+                                    item[1]["episode_no"]))
+    return [row for _, row in in_range]

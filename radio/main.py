@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import RedirectResponse
 
 from . import db
-from .db import CollisionError, connect, rebuild_episodes, write_tx
+from .db import CollisionError, connect, query_schedule, rebuild_episodes, write_tx
 from .schemas import (
     EpisodeOut,
     OverrideUpsert,
@@ -42,8 +42,23 @@ app = FastAPI(
     description=(
         "Manage weekly radio shows with IANA timezones, DST-aware scheduling "
         "(gap -> skip, fold -> earlier instant), per-episode overrides and "
-        "transactional same-instant collision rejection. "
-        "Try the demo flow in **Try it out** below."
+        "transactional same-instant collision rejection.\n\n"
+        "`GET /schedule` keeps **microsecond precision** on a half-open UTC "
+        "range `[start, end)`: it positions rows with one indexed range scan "
+        "on whole-second text-prefix bounds, then filters and sorts on the "
+        "parsed UTC instants, so a whole-second episode (e.g. "
+        "`2026-02-10T23:00:00Z`) and a fractional-second one "
+        "(`2026-02-10T23:00:00.500000Z`) coexist in the same second without "
+        "being missed or reordered.\n\n"
+        "Demo flow in **Try it out** (seed data already contains that "
+        "same-second pair):\n"
+        "1. `GET /schedule` with start `2026-02-10T23:00:00Z`, end "
+        "`2026-02-10T23:00:01Z` -> both rows, whole second first.\n"
+        "2. Move the end to `2026-02-10T23:00:00.500000Z` -> the fractional "
+        "row disappears (exclusive end).\n"
+        "3. `PUT /shows/1/episodes/6` with `air_utc` "
+        "`2026-02-10T23:00:00.500000Z` -> **409 collision**, whole edit rolled "
+        "back; one microsecond away (`.500001Z`) is accepted."
     ),
     version="1.0.0",
     lifespan=lifespan,
@@ -238,30 +253,33 @@ def list_episodes(show_id: int,
 
 
 # --------------------------------------------------------------------------- #
-# Schedule query: half-open UTC range [start, end), one indexed range scan
+# Schedule query: half-open UTC range [start, end)
+#
+# Stage 1: one indexed range scan on the materialised episodes table, using
+# whole-second text-prefix bounds (a superset of the answer).  Stage 2: the
+# stored ISO text is parsed back into UTC datetimes and the exact
+# microsecond-accurate half-open predicate and chronological ordering are
+# applied in Python.  Comparing parsed datetimes -- never raw strings -- is
+# what lets a whole-second episode (``...:00Z``) and a fractional-second one
+# (``...:00.500000Z``) coexist in the same second without being missed or
+# reordered.  The single-statement scan reads one committed snapshot.
 # --------------------------------------------------------------------------- #
 
 @app.get("/schedule", response_model=list[ScheduleRow], tags=["schedule"])
 def get_schedule(
-    start: datetime = Query(description="Range start (inclusive), timezone-aware"),
-    end: datetime = Query(description="Range end (exclusive), timezone-aware"),
+    start: datetime = Query(
+        description="Range start (inclusive), timezone-aware; microsecond precision"
+    ),
+    end: datetime = Query(
+        description="Range end (exclusive), timezone-aware; microsecond precision"
+    ),
     conn: sqlite3.Connection = Depends(get_conn),
 ) -> list[ScheduleRow]:
     if start.tzinfo is None or end.tzinfo is None:
         raise HTTPException(422, "start and end must be timezone-aware ISO-8601 datetimes")
     if not end > start:
         raise HTTPException(422, "end must be strictly after start")
-    start_utc = to_iso_z(start)
-    end_utc = to_iso_z(end)
-    # Only episodes that actually go on air have an air_utc and are indexed.
-    rows = conn.execute(
-        "SELECT e.show_id, s.name AS show_name, e.episode_no, e.status, "
-        "       e.air_utc, e.local_date "
-        "FROM episodes e JOIN shows s ON s.id = e.show_id "
-        "WHERE e.air_utc >= ? AND e.air_utc < ? "
-        "ORDER BY e.air_utc, e.show_id, e.episode_no",
-        (start_utc, end_utc),
-    ).fetchall()
+    rows = query_schedule(conn, start, end)
     return [ScheduleRow(**_with_utc(row)) for row in rows]
 
 
