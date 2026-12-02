@@ -1,0 +1,20 @@
+services:
+  radio:
+    build: .
+    image: community-radio-schedule:latest
+    container_name: community-radio
+    ports:
+      - "8000:8000"
+    environment:
+      RADIO_DB_PATH: /data/radio.db
+      RADIO_SEED: "1"            # seed demo data only while the DB is empty
+    volumes:
+      - radio-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  radio-data:
